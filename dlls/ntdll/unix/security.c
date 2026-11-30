@@ -23,6 +23,7 @@
 #pragma makedep unix
 #endif
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -417,22 +418,30 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
 
     case TokenGroups:
     case TokenLogonSid:
+    case TokenRestrictedSids:
     {
         /* reply buffer is always shorter than output one */
-        void *buffer = malloc( length );
+        void *buffer = NULL;
         TOKEN_GROUPS *groups = info;
-        ULONG i, count, needed_size;
+        ULONG i, count;
+        ULONGLONG needed_size;
+
+        if (length && !(buffer = malloc( length ))) return STATUS_NO_MEMORY;
 
         SERVER_START_REQ( get_token_groups )
         {
             req->handle = wine_server_obj_handle( token );
             req->attr_mask = (class == TokenLogonSid) ? SE_GROUP_LOGON_ID : 0;
+            req->restricted = (class == TokenRestrictedSids);
             wine_server_set_reply( req, buffer, length );
             status = wine_server_call( req );
 
             count = reply->attr_len / sizeof(unsigned int);
-            needed_size = offsetof( TOKEN_GROUPS, Groups[count] ) + reply->sid_len;
+            needed_size = offsetof( TOKEN_GROUPS, Groups ) + (ULONGLONG)count * sizeof(SID_AND_ATTRIBUTES)
+                          + reply->sid_len;
+            if (needed_size > UINT_MAX) status = STATUS_INTEGER_OVERFLOW;
             if (status == STATUS_SUCCESS && needed_size > length) status = STATUS_BUFFER_TOO_SMALL;
+            if (status == STATUS_SUCCESS && !groups) status = STATUS_ACCESS_VIOLATION;
 
             if (status == STATUS_SUCCESS)
             {
@@ -440,7 +449,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
                 SID *sids = (SID *)&groups->Groups[count];
 
                 groups->GroupCount = count;
-                memcpy( sids, attr + count, reply->sid_len );
+                if (reply->sid_len) memcpy( sids, attr + count, reply->sid_len );
                 for (i = 0; i < count; i++)
                 {
                     groups->Groups[i].Attributes = attr[i];
@@ -802,49 +811,69 @@ NTSTATUS WINAPI NtAdjustPrivilegesToken( HANDLE token, BOOLEAN disable, TOKEN_PR
 }
 
 
+static NTSTATUS pack_token_sids( const TOKEN_GROUPS *groups, SID **sids, data_size_t *size )
+{
+    data_size_t len, total = 0;
+    BYTE *ptr;
+    DWORD i;
+
+    *sids = NULL;
+    *size = 0;
+    if (!groups) return STATUS_SUCCESS;
+
+    for (i = 0; i < groups->GroupCount; i++)
+    {
+        const SID *sid = groups->Groups[i].Sid;
+
+        if (!sid || sid->Revision != SID_REVISION || sid->SubAuthorityCount > SID_MAX_SUB_AUTHORITIES)
+            return STATUS_INVALID_SID;
+        len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
+        if (total > UINT_MAX - len) return STATUS_INTEGER_OVERFLOW;
+        total += len;
+    }
+
+    if (!total) return STATUS_SUCCESS;
+    if (!(*sids = malloc( total ))) return STATUS_NO_MEMORY;
+    for (i = 0, ptr = (BYTE *)*sids; i < groups->GroupCount; i++, ptr += len)
+    {
+        const SID *sid = groups->Groups[i].Sid;
+
+        len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
+        memcpy( ptr, sid, len );
+    }
+    *size = total;
+    return STATUS_SUCCESS;
+}
+
 /***********************************************************************
  *             NtFilterToken  (NTDLL.@)
  */
 NTSTATUS WINAPI NtFilterToken( HANDLE token, ULONG flags, TOKEN_GROUPS *disable_sids,
                                TOKEN_PRIVILEGES *privileges, TOKEN_GROUPS *restrict_sids, HANDLE *new_token )
 {
-    data_size_t privileges_len = 0;
-    data_size_t sids_len = 0;
-    SID *sids = NULL;
+    data_size_t privileges_len = 0, disable_len, restrict_len;
+    SID *disabled = NULL, *restricted = NULL;
     unsigned int status;
 
     TRACE( "%p %#x %p %p %p %p\n", token, flags, disable_sids, privileges,
            restrict_sids, new_token );
 
-    if (flags)
-        FIXME( "flags %#x unsupported\n", flags );
-
-    if (restrict_sids)
-        FIXME( "support for restricting sids not yet implemented\n" );
+    if (flags & ~WRITE_RESTRICTED)
+        FIXME( "flags %#x unsupported\n", flags & ~WRITE_RESTRICTED );
 
     if (privileges)
-        privileges_len = privileges->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
-
-    if (disable_sids)
     {
-        DWORD len, i;
-        BYTE *tmp;
+        if (privileges->PrivilegeCount > UINT_MAX / sizeof(LUID_AND_ATTRIBUTES))
+            return STATUS_INTEGER_OVERFLOW;
+        privileges_len = privileges->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
+    }
 
-        for (i = 0; i < disable_sids->GroupCount; i++)
-        {
-            SID *sid = disable_sids->Groups[i].Sid;
-            sids_len += offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
-        }
-
-        sids = malloc( sids_len );
-        if (!sids) return STATUS_NO_MEMORY;
-
-        for (i = 0, tmp = (BYTE *)sids; i < disable_sids->GroupCount; i++, tmp += len)
-        {
-            SID *sid = disable_sids->Groups[i].Sid;
-            len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
-            memcpy( tmp, disable_sids->Groups[i].Sid, len );
-        }
+    if ((status = pack_token_sids( disable_sids, &disabled, &disable_len ))) return status;
+    if ((status = pack_token_sids( restrict_sids, &restricted, &restrict_len ))) goto done;
+    if ((ULONGLONG)privileges_len + disable_len + restrict_len > UINT_MAX)
+    {
+        status = STATUS_INTEGER_OVERFLOW;
+        goto done;
     }
 
     SERVER_START_REQ( filter_token )
@@ -852,14 +881,18 @@ NTSTATUS WINAPI NtFilterToken( HANDLE token, ULONG flags, TOKEN_GROUPS *disable_
         req->handle          = wine_server_obj_handle( token );
         req->flags           = flags;
         req->privileges_size = privileges_len;
-        wine_server_add_data( req, privileges->Privileges, privileges_len );
-        wine_server_add_data( req, sids, sids_len );
+        req->disable_sids_size = disable_len;
+        if (privileges_len) wine_server_add_data( req, privileges->Privileges, privileges_len );
+        wine_server_add_data( req, disabled, disable_len );
+        wine_server_add_data( req, restricted, restrict_len );
         status = wine_server_call( req );
         if (!status) *new_token = wine_server_ptr_handle( reply->new_handle );
     }
     SERVER_END_REQ;
 
-    free( sids );
+done:
+    free( restricted );
+    free( disabled );
     return status;
 }
 

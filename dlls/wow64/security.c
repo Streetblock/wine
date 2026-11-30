@@ -487,6 +487,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
 
     case TokenGroups:  /* TOKEN_GROUPS */
     case TokenLogonSid:   /* TOKEN_GROUPS */
+    case TokenRestrictedSids:  /* TOKEN_GROUPS */
     {
         TOKEN_GROUPS32 *groups32 = info;
         TOKEN_GROUPS *groups;
@@ -501,12 +502,14 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
         group32_len = offsetof( TOKEN_GROUPS32, Groups[groups->GroupCount] );
         sid_len = ret_size - group_len;
         ret_size = group32_len + sid_len;
-        if (len >= ret_size)
+        if (len < ret_size) status = STATUS_BUFFER_TOO_SMALL;
+        else if (!groups32) status = STATUS_ACCESS_VIOLATION;
+        else
         {
             SID *sid = (SID *)((char *)groups + group_len);
             SID *sid32 = (SID *)((char *)groups32 + group32_len);
 
-            memcpy( sid32, sid, sid_len );
+            if (sid_len) memcpy( sid32, sid, sid_len );
             groups32->GroupCount = groups->GroupCount;
             for (i = 0; i < groups->GroupCount; i++)
             {
@@ -514,7 +517,6 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
                 groups32->Groups[i].Attributes = groups->Groups[i].Attributes;
             }
         }
-        else status = STATUS_BUFFER_TOO_SMALL;
         if (retlen) *retlen = ret_size;
         return status;
     }

@@ -2679,8 +2679,10 @@ static void dump_filter_token_request( const struct filter_token_request *req )
     fprintf( stderr, " handle=%04x", req->handle );
     fprintf( stderr, ", flags=%08x", req->flags );
     fprintf( stderr, ", privileges_size=%u", req->privileges_size );
+    fprintf( stderr, ", disable_sids_size=%u", req->disable_sids_size );
     dump_varargs_luid_attr( ", privileges=", min( cur_size, req->privileges_size ));
-    dump_varargs_sid( ", disable_sids=", cur_size );
+    dump_varargs_sids( ", disable_sids=", min( cur_size, req->disable_sids_size ));
+    dump_varargs_sids( ", restrict_sids=", cur_size );
 }
 
 static void dump_filter_token_reply( const struct filter_token_reply *req )
@@ -2720,6 +2722,7 @@ static void dump_get_token_groups_request( const struct get_token_groups_request
 {
     fprintf( stderr, " handle=%04x", req->handle );
     fprintf( stderr, ", attr_mask=%08x", req->attr_mask );
+    fprintf( stderr, ", restricted=%08x", req->restricted );
 }
 
 static void dump_get_token_groups_reply( const struct get_token_groups_reply *req )
@@ -4544,6 +4547,7 @@ static const struct
     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },
     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },
+    { "INVALID_SID",                 STATUS_INVALID_SID },
     { "INVALID_STATE_TRANSITION",    STATUS_INVALID_STATE_TRANSITION },
     { "INVALID_USER_BUFFER",         STATUS_INVALID_USER_BUFFER },
     { "IO_REPARSE_DATA_INVALID",     STATUS_IO_REPARSE_DATA_INVALID },

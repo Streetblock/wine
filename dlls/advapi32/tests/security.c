@@ -5381,6 +5381,218 @@ static void test_CreateRestrictedToken(void)
     CloseHandle(process_token);
 }
 
+static void check_restricting_sids(unsigned int line, HANDLE token, PSID sid, DWORD count)
+{
+    TOKEN_GROUPS *groups;
+    DWORD i, len, size;
+    BOOL ret;
+
+    size = 0;
+    ret = GetTokenInformation(token, TokenRestrictedSids, NULL, 0, &size);
+    ok_(__FILE__, line)(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+                       "got %d, error %lu\n", ret, GetLastError());
+    if (ret || GetLastError() != ERROR_INSUFFICIENT_BUFFER) return;
+    ok_(__FILE__, line)(size >= sizeof(groups->GroupCount), "got buffer size %lu\n", size);
+    if (size < sizeof(groups->GroupCount)) return;
+
+    groups = malloc(size);
+    len = 0;
+    ret = GetTokenInformation(token, TokenRestrictedSids, groups, size - 1, &len);
+    ok_(__FILE__, line)(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+                       "got %d, error %lu\n", ret, GetLastError());
+    ok_(__FILE__, line)(len == size, "got %lu, expected %lu\n", len, size);
+
+    ret = GetTokenInformation(token, TokenRestrictedSids, groups, size, &len);
+    ok_(__FILE__, line)(ret, "GetTokenInformation failed, error %lu\n", GetLastError());
+    if (ret)
+    {
+        ok_(__FILE__, line)(groups->GroupCount == count, "got %lu restricting SIDs, expected %lu\n",
+                           groups->GroupCount, count);
+        if (groups->GroupCount == count)
+        {
+            for (i = 0; i < count; i++)
+            {
+                ok_(__FILE__, line)(EqualSid(groups->Groups[i].Sid, sid), "got wrong SID at %lu\n", i);
+                ok_(__FILE__, line)(groups->Groups[i].Attributes ==
+                                   (SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED),
+                                   "got wrong attributes %#lx at %lu\n", groups->Groups[i].Attributes, i);
+            }
+        }
+    }
+    free(groups);
+
+    SetLastError(0);
+    ret = IsTokenRestricted(token);
+    ok_(__FILE__, line)(!!ret == !!count, "IsTokenRestricted returned %d, expected %d\n", ret, !!count);
+    if (!count) ok_(__FILE__, line)(!GetLastError(), "got error %lu\n", GetLastError());
+}
+
+static void check_restricted_token_access(unsigned int line, SECURITY_DESCRIPTOR *sd, HANDLE token,
+                                          DWORD requested, DWORD expected)
+{
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    PRIVILEGE_SET privileges;
+    DWORD size = sizeof(privileges), granted = 0xdeadbeef;
+    BOOL allowed = 0xdeadbeef, ret;
+
+    ret = AccessCheck(sd, token, requested, &mapping, &privileges, &size, &granted, &allowed);
+    ok_(__FILE__, line)(ret, "AccessCheck failed, error %lu\n", GetLastError());
+    if (ret)
+    {
+        ok_(__FILE__, line)(!!allowed == !!expected, "request %#lx got access status %d\n", requested, allowed);
+        ok_(__FILE__, line)(granted == expected, "request %#lx granted %#lx, expected %#lx\n",
+                           requested, granted, expected);
+    }
+}
+
+static void test_TokenRestrictedSids(void)
+{
+    PSID everyone = NULL, sid = NULL, owner = NULL;
+    HANDLE process_token, token, restricted, duplicate, no_query, refiltered;
+    SID_AND_ATTRIBUTES restricting[2];
+    SECURITY_DESCRIPTOR sd;
+    char acl_buffer[256], groups_buffer[256];
+    ACL *dacl = (ACL *)acl_buffer;
+    DWORD size;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process_token);
+    ok(ret, "OpenProcessToken failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateTokenEx(process_token, TOKEN_DUPLICATE | TOKEN_QUERY, NULL, SecurityImpersonation,
+                           TokenImpersonation, &token);
+    ok(ret, "DuplicateTokenEx failed, error %lu\n", GetLastError());
+    CloseHandle(process_token);
+    if (!ret) return;
+
+    if (IsTokenRestricted(token))
+    {
+        skip("The process token already has restricting SIDs\n");
+        goto done;
+    }
+    check_restricting_sids(__LINE__, token, NULL, 0);
+
+    ret = ConvertStringSidToSidA("S-1-1-0", &everyone);
+    ok(ret, "ConvertStringSidToSidA failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    ret = ConvertStringSidToSidA("S-1-5-21-93476-23408-4576-1234", &sid);
+    ok(ret, "ConvertStringSidToSidA failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    ret = ConvertStringSidToSidA("S-1-5-21-93476-23408-4576-5678", &owner);
+    ok(ret, "ConvertStringSidToSidA failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+
+    restricting[0].Sid = sid;
+    restricting[0].Attributes = 0;
+    restricting[1] = restricting[0];
+    ret = CreateRestrictedToken(token, 0, 0, NULL, 0, NULL, ARRAY_SIZE(restricting), restricting, &restricted);
+    ok(ret, "CreateRestrictedToken failed, error %lu\n", GetLastError());
+    if (!ret) goto done;
+    check_restricting_sids(__LINE__, restricted, sid, ARRAY_SIZE(restricting));
+
+    ret = DuplicateTokenEx(restricted, TOKEN_QUERY, NULL, SecurityImpersonation, TokenImpersonation, &duplicate);
+    ok(ret, "DuplicateTokenEx failed, error %lu\n", GetLastError());
+    if (ret)
+    {
+        check_restricting_sids(__LINE__, duplicate, sid, ARRAY_SIZE(restricting));
+        CloseHandle(duplicate);
+    }
+
+    ret = DuplicateHandle(GetCurrentProcess(), restricted, GetCurrentProcess(), &no_query,
+                          TOKEN_DUPLICATE, FALSE, 0);
+    ok(ret, "DuplicateHandle failed, error %lu\n", GetLastError());
+    if (ret)
+    {
+        ret = GetTokenInformation(no_query, TokenRestrictedSids, groups_buffer, sizeof(groups_buffer), &size);
+        ok(!ret && GetLastError() == ERROR_ACCESS_DENIED, "got %d, error %lu\n", ret, GetLastError());
+        CloseHandle(no_query);
+    }
+
+    ret = InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    ok(ret, "InitializeSecurityDescriptor failed, error %lu\n", GetLastError());
+    ret = SetSecurityDescriptorOwner(&sd, owner, FALSE);
+    ok(ret, "SetSecurityDescriptorOwner failed, error %lu\n", GetLastError());
+    ret = SetSecurityDescriptorGroup(&sd, owner, FALSE);
+    ok(ret, "SetSecurityDescriptorGroup failed, error %lu\n", GetLastError());
+    ret = InitializeAcl(dacl, sizeof(acl_buffer), ACL_REVISION);
+    ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+    ret = SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+    ok(ret, "SetSecurityDescriptorDacl failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAce(dacl, ACL_REVISION, FILE_READ_DATA | FILE_WRITE_DATA, everyone);
+    ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+
+    /* Without a matching restricting ACE, the normal grants are insufficient. */
+    check_restricted_token_access(__LINE__, &sd, token, FILE_READ_DATA, FILE_READ_DATA);
+    check_restricted_token_access(__LINE__, &sd, restricted, FILE_READ_DATA, 0);
+
+    ret = CreateRestrictedToken(token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 1, restricting, &duplicate);
+    ok(ret, "CreateRestrictedToken failed, error %lu\n", GetLastError());
+    if (ret)
+    {
+        check_restricting_sids(__LINE__, duplicate, sid, 1);
+        check_restricted_token_access(__LINE__, &sd, duplicate, FILE_READ_DATA, FILE_READ_DATA);
+        check_restricted_token_access(__LINE__, &sd, duplicate, FILE_WRITE_DATA, 0);
+        ret = AddAccessAllowedAce(dacl, ACL_REVISION, FILE_WRITE_DATA, sid);
+        ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+        check_restricted_token_access(__LINE__, &sd, duplicate, FILE_WRITE_DATA, FILE_WRITE_DATA);
+
+        restricting[1].Sid = owner;
+        ret = CreateRestrictedToken(duplicate, WRITE_RESTRICTED, 0, NULL, 0, NULL, 1, restricting, &refiltered);
+        ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError());
+        if (ret) CloseHandle(refiltered);
+
+        ret = CreateRestrictedToken(duplicate, 0, 0, NULL, 0, NULL, ARRAY_SIZE(restricting), restricting, &refiltered);
+        ok(ret, "CreateRestrictedToken failed, error %lu\n", GetLastError());
+        if (ret)
+        {
+            check_restricting_sids(__LINE__, refiltered, sid, 1);
+            check_restricted_token_access(__LINE__, &sd, refiltered, FILE_READ_DATA, 0);
+            CloseHandle(refiltered);
+        }
+        CloseHandle(duplicate);
+    }
+
+    ret = CreateRestrictedToken(restricted, 0, 0, NULL, 0, NULL, 0, NULL, &refiltered);
+    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError());
+    if (ret) CloseHandle(refiltered);
+    restricting[0].Sid = owner;
+    ret = CreateRestrictedToken(restricted, 0, 0, NULL, 0, NULL, 1, restricting, &refiltered);
+    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError());
+    if (ret) CloseHandle(refiltered);
+
+    ret = InitializeAcl(dacl, sizeof(acl_buffer), ACL_REVISION);
+    ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAce(dacl, ACL_REVISION, FILE_READ_DATA, sid);
+    ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+    /* A restricting ACE cannot by itself grant access. */
+    check_restricted_token_access(__LINE__, &sd, restricted, FILE_READ_DATA, 0);
+    ret = AddAccessAllowedAce(dacl, ACL_REVISION, FILE_READ_DATA | FILE_WRITE_DATA, everyone);
+    ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+    check_restricted_token_access(__LINE__, &sd, restricted, FILE_READ_DATA, FILE_READ_DATA);
+    check_restricted_token_access(__LINE__, &sd, restricted, FILE_WRITE_DATA, 0);
+    check_restricted_token_access(__LINE__, &sd, restricted, MAXIMUM_ALLOWED, FILE_READ_DATA);
+    check_restricted_token_access(__LINE__, &sd, restricted, MAXIMUM_ALLOWED | FILE_WRITE_DATA, 0);
+    check_restricted_token_access(__LINE__, &sd, restricted, MAXIMUM_ALLOWED | FILE_READ_DATA, FILE_READ_DATA);
+
+    ret = InitializeAcl(dacl, sizeof(acl_buffer), ACL_REVISION);
+    ok(ret, "InitializeAcl failed, error %lu\n", GetLastError());
+    ret = AddAccessDeniedAce(dacl, ACL_REVISION, FILE_READ_DATA, sid);
+    ok(ret, "AddAccessDeniedAce failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAce(dacl, ACL_REVISION, FILE_READ_DATA, sid);
+    ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+    ret = AddAccessAllowedAce(dacl, ACL_REVISION, FILE_READ_DATA, everyone);
+    ok(ret, "AddAccessAllowedAce failed, error %lu\n", GetLastError());
+    check_restricted_token_access(__LINE__, &sd, token, FILE_READ_DATA, FILE_READ_DATA);
+    check_restricted_token_access(__LINE__, &sd, restricted, FILE_READ_DATA, 0);
+
+    CloseHandle(restricted);
+done:
+    LocalFree(owner);
+    LocalFree(sid);
+    LocalFree(everyone);
+    CloseHandle(token);
+}
+
 static void validate_default_security_descriptor(SECURITY_DESCRIPTOR *sd)
 {
     BOOL ret, present, defaulted;
@@ -8878,6 +9090,7 @@ START_TEST(security)
     test_GetUserNameA();
     test_GetUserNameW();
     test_CreateRestrictedToken();
+    test_TokenRestrictedSids();
     test_TokenIntegrityLevel();
     test_default_dacl_owner_group_sid();
     test_AdjustTokenPrivileges();

@@ -4959,8 +4959,11 @@ struct filter_token_request
     obj_handle_t  handle;
     unsigned int  flags;
     data_size_t   privileges_size;
+    data_size_t   disable_sids_size;
     /* VARARG(privileges,luid_attr,privileges_size); */
-    /* VARARG(disable_sids,sid); */
+    /* VARARG(disable_sids,sids,disable_sids_size); */
+    /* VARARG(restrict_sids,sids); */
+    char __pad_28[4];
 };
 struct filter_token_reply
 {
@@ -5008,7 +5011,7 @@ struct get_token_groups_request
     struct request_header __header;
     obj_handle_t    handle;
     unsigned int    attr_mask;
-    char __pad_20[4];
+    unsigned int    restricted;
 };
 struct get_token_groups_reply
 {
@@ -7200,6 +7203,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 990
+#define SERVER_PROTOCOL_VERSION 991
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
