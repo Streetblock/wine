@@ -601,6 +601,8 @@ NTSTATUS __cdecl initialize_security_context( handle_t binding, DWORD thread_id,
     NTSTATUS status, status2;
     UINT i;
 
+    if ((input && input->cBuffers > MAX_SEC_BUFFERS) || (output && output->cBuffers > MAX_SEC_BUFFERS))
+        return SEC_E_INVALID_TOKEN;
     if (package_id >= packages_count)
         return STATUS_NO_SUCH_PACKAGE;
     if (!packages[package_id].funcs->InitLsaModeContext)
@@ -664,6 +666,8 @@ NTSTATUS __cdecl accept_security_context( handle_t binding, DWORD thread_id,
     NTSTATUS status, status2;
     UINT i;
 
+    if ((input && input->cBuffers > MAX_SEC_BUFFERS) || (output && output->cBuffers > MAX_SEC_BUFFERS))
+        return SEC_E_INVALID_TOKEN;
     if (package_id >= packages_count)
         return STATUS_NO_SUCH_PACKAGE;
     if (!packages[package_id].funcs->AcceptLsaModeContext)

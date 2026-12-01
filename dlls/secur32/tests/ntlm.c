@@ -1550,8 +1550,8 @@ static void test_cred_multiple_use(void)
     CtxtHandle              ctxt1 = {0};
     CtxtHandle              ctxt2 = {0};
     SecBufferDesc           buffer_desc;
-    SecBuffer               buffers[1];
-    ULONG                   ctxt_attr;
+    SecBuffer               buffers[2] = {{0, SECBUFFER_EMPTY, NULL}};
+    ULONG                   ctxt_attr, max_token;
     TimeStamp               ttl;
 
     if(QuerySecurityPackageInfoA(sec_pkg_name, &pkg_info) != SEC_E_OK)
@@ -1559,9 +1559,10 @@ static void test_cred_multiple_use(void)
         ok(0, "NTLM package not installed, skipping test\n");
         return;
     }
-    buffers[0].cbBuffer = pkg_info->cbMaxToken;
-    buffers[0].BufferType = SECBUFFER_TOKEN;
-    buffers[0].pvBuffer = HeapAlloc(GetProcessHeap(), 0, buffers[0].cbBuffer);
+    max_token = pkg_info->cbMaxToken;
+    buffers[1].cbBuffer = max_token;
+    buffers[1].BufferType = SECBUFFER_TOKEN;
+    buffers[1].pvBuffer = HeapAlloc(GetProcessHeap(), 0, max_token);
 
     FreeContextBuffer(pkg_info);
 
@@ -1579,18 +1580,23 @@ static void test_cred_multiple_use(void)
             getSecError(ret));
 
     buffer_desc.ulVersion = SECBUFFER_VERSION;
-    buffer_desc.cBuffers = ARRAY_SIZE(buffers);
-    buffer_desc.pBuffers = buffers;
+    buffer_desc.cBuffers = 1;
+    buffer_desc.pBuffers = &buffers[1];
 
     ret = InitializeSecurityContextA(&cred, NULL, NULL, ISC_REQ_CONNECTION,
             0, SECURITY_NETWORK_DREP, NULL, 0, &ctxt1, &buffer_desc,
             &ctxt_attr, &ttl);
     ok(ret == SEC_I_CONTINUE_NEEDED, "InitializeSecurityContextA failed with error 0x%lx\n", ret);
 
+    buffer_desc.cBuffers = ARRAY_SIZE(buffers);
+    buffer_desc.pBuffers = buffers;
+    buffers[1].cbBuffer = max_token;
     ret = InitializeSecurityContextA(&cred, NULL, NULL, ISC_REQ_CONNECTION,
             0, SECURITY_NETWORK_DREP, NULL, 0, &ctxt2, &buffer_desc,
             &ctxt_attr, &ttl);
     ok(ret == SEC_I_CONTINUE_NEEDED, "Second InitializeSecurityContextA on cred handle failed with error 0x%lx\n", ret);
+    ok(buffers[1].cbBuffer && buffers[1].cbBuffer < max_token,
+            "Expected a token in the second buffer, got %lu bytes\n", buffers[1].cbBuffer);
 
     ret = DeleteSecurityContext(&ctxt1);
     ok(ret == SEC_E_OK, "DeleteSecurityContext failed with error 0x%lx\n", ret);
@@ -1599,7 +1605,7 @@ static void test_cred_multiple_use(void)
     ret = FreeCredentialsHandle(&cred);
     ok(ret == SEC_E_OK, "FreeCredentialsHandle failed with error 0x%lx\n", ret);
 
-    HeapFree(GetProcessHeap(), 0, buffers[0].pvBuffer);
+    HeapFree(GetProcessHeap(), 0, buffers[1].pvBuffer);
 }
 
 static void test_null_auth_data(void)
